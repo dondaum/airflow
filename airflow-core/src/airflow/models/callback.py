@@ -92,6 +92,26 @@ class CallbackType(StrEnum):
     DAG_PROCESSOR = "dag_processor"
 
 
+# TODO: Find a better place for this function
+def persist_executor_callbacks(callbacks: list[Callback], session: Session) -> None:
+    """Store execturo callbacks and set their state to PENDING."""
+    for callback in callbacks:
+        if isinstance(callback, ExecutorCallback):
+            callback.state = CallbackState.PENDING
+            session.add(callback)
+        else:
+            raise ValueError(f"Unsupported callback type: {type(callback)}")
+
+
+# TODO: Is this needed ?
+class CallbackSource(StrEnum):
+    """Where/why this callback was triggered."""
+
+    DEADLINE = "deadline"
+    DAG = "dag"
+    TASK = "task"
+
+
 class CallbackDefinitionProtocol(Protocol):
     """Protocol for TaskSDK Callback definition."""
 

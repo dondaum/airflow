@@ -25,7 +25,7 @@ import inspect
 import os
 import sys
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -78,6 +78,7 @@ from airflow.sdk.definitions.asset import (
     AssetUniqueKey,
     AssetUriRef,
 )
+from airflow.sdk.definitions.callback import SyncCallback
 from airflow.sdk.definitions.context import render_template_to_string
 from airflow.sdk.definitions.external_clear import SupportsExternalClearTarget
 from airflow.sdk.definitions.loop import LoopDecision
@@ -2320,16 +2321,29 @@ def _run_task_state_change_callbacks(
     from airflow.sdk.definitions.context import CallbackMeta, CallbackSource
 
     context["callback"] = CallbackMeta(source=CallbackSource.TASK)
+    from importlib import import_module
+
     callback: Callable[[Context], None]
     for i, callback in enumerate(getattr(task, kind)):
         try:
-            create_executable_runner(callback, context_get_outlet_events(context), logger=log).run(context)
+            if isinstance(callback, SyncCallback):
+                module_path, function_name = callback.path.rsplit(".", 1)
+                module = import_module(module_path)
+                callback_callable = getattr(module, function_name)
+                create_executable_runner(
+                    callback_callable, context_get_outlet_events(context), logger=log
+                ).run(context)
+            # TODO: Think about AsyncCallbacks here.
+            else:
+                create_executable_runner(callback, context_get_outlet_events(context), logger=log).run(
+                    context
+                )
         except Exception:
             log.exception("Failed to run task callback", kind=kind, index=i, callback=callback)
 
 
 def _send_error_email_notification(
-    task: BaseOperator | MappedOperator,
+    email: str | Sequence[str] | None,
     ti: RuntimeTaskInstance,
     context: Context,
     error: BaseException | str | None,
@@ -2347,7 +2361,7 @@ def _send_error_email_notification(
     (``_execute_email_callbacks``) funnel through this function, so the resolved backend is used
     consistently regardless of how the task failed.
     """
-    if not task.email:
+    if not email:
         return
 
     email_backend = conf.get("email", "email_backend", fallback=_DEFAULT_EMAIL_BACKEND)
@@ -2405,7 +2419,7 @@ def _send_error_email_notification(
         "max_tries": ti.max_tries,
     }
     email_context = {**context, **additional_context}
-    to_emails = task.email
+    to_emails = email
     if not to_emails:
         return
 
@@ -2698,7 +2712,7 @@ def finalize(
         except Exception:
             log.exception("error calling listener")
         if error and task.email_on_retry and task.email:
-            _send_error_email_notification(task, ti, context, error, log)
+            _send_error_email_notification(task.email, ti, context, error, log)
     elif state == TaskInstanceState.FAILED:
         _run_task_state_change_callbacks(task, "on_failure_callback", context, log)
         try:
@@ -2708,7 +2722,7 @@ def finalize(
         except Exception:
             log.exception("error calling listener")
         if error and task.email_on_failure and task.email:
-            _send_error_email_notification(task, ti, context, error, log)
+            _send_error_email_notification(task.email, ti, context, error, log)
     elif state == TaskInstanceState.AWAITING_INPUT:
         try:
             get_listener_manager().hook.on_task_instance_awaiting_input(

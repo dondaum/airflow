@@ -44,10 +44,12 @@ from sqlalchemy.orm import Mapped, Session, mapped_column, relationship, selecti
 from sqlalchemy.sql.functions import coalesce
 
 from airflow._shared.timezones import timezone
+from airflow.api_fastapi.execution_api.datamodels.taskinstance import TIRunContext
 from airflow.assets.manager import AssetManager
 from airflow.configuration import conf
 from airflow.models.asset import AssetWatcherModel
 from airflow.models.base import Base, StringID
+from airflow.models.callback import Callback, persist_executor_callbacks
 from airflow.models.taskinstance import TaskInstance
 from airflow.serialization.enums import stringify_encoding_keys
 from airflow.triggers.base import AssetTriggerEvent, BaseTaskEndEvent
@@ -980,28 +982,60 @@ def _(
             TaskInstanceState.FAILED,
             TaskInstanceState.UP_FOR_RETRY,
         ):
-            if task_instance.dag_model.relative_fileloc is None:
-                raise RuntimeError("relative_fileloc should not be None for a finished task")
-            from airflow.models.dag_version import _resolve_ti_callback_bundle_info
+            if conf.getboolean("dag_processor", "run_callbacks"):
+                if task_instance.dag_model.relative_fileloc is None:
+                    raise RuntimeError("relative_fileloc should not be None for a finished task")
+                from airflow.models.dag_version import _resolve_ti_callback_bundle_info
 
-            bundle_name, bundle_version, version_data = _resolve_ti_callback_bundle_info(task_instance)
-            request = TaskCallbackRequest(
-                filepath=task_instance.dag_model.relative_fileloc,
-                ti=task_instance_to_runtime(
-                    task_instance,
-                    model=TIDataModel,
-                    map_index=TaskCoordinateResolver(dag_bag, session).public_map_index(task_instance),
-                ),
-                task_callback_type=callback_type,
-                bundle_name=bundle_name,
-                bundle_version=bundle_version,
-                version_data=version_data,
-            )
-            log.info("Sending callback: %s", request)
-            try:
-                DatabaseCallbackSink().send(callback=request, session=session)
-            except Exception:
-                log.exception("Failed to send callback.")
+                bundle_name, bundle_version, version_data = _resolve_ti_callback_bundle_info(task_instance)
+                request = TaskCallbackRequest(
+                    filepath=task_instance.dag_model.relative_fileloc,
+                    ti=task_instance_to_runtime(
+                        task_instance,
+                        model=TIDataModel,
+                        map_index=TaskCoordinateResolver(dag_bag, session).public_map_index(task_instance),
+                    ),
+                    task_callback_type=callback_type,
+                    bundle_name=bundle_name,
+                    bundle_version=bundle_version,
+                    version_data=version_data,
+                )
+                log.info("Sending callback: %s", request)
+                try:
+                    DatabaseCallbackSink().send(callback=request, session=session)
+                except Exception:
+                    log.exception("Failed to send callback.")
+            else:
+                context = TIRunContext(
+                    dag_run=task_instance.dag_run,
+                    max_tries=task_instance.max_tries,
+                    variables=[],
+                    connections=[],
+                    xcom_keys_to_clear=[],
+                )
+                all_callbacks: list[Callback] = []
+
+                if callback_type == TaskInstanceState.SUCCESS:
+                    # FIX: Why is task None here ?
+                    task_callback_type = dag.get_task(task_instance.task_id).on_success_callback
+                elif callback_type == TaskInstanceState.FAILED:
+                    task_callback_type = dag.get_task(task_instance.task_id).on_failure_callback
+                elif callback_type == TaskInstanceState.UP_FOR_RETRY:
+                    task_callback_type = dag.get_task(task_instance.task_id).on_retry_callback
+                else:
+                    raise ValueError(f"Unsupported callback type: {callback_type}")
+
+                for callback in task_callback_type:
+                    make_callback = Callback.create_from_sdk_def(
+                        callback_def=callback,
+                        dag_id=task_instance.dag_id,
+                        dag_run_id=task_instance.dag_run.id,
+                        # bundle_name and version are not needed as they are later
+                        # inferred by the DagRun here airflow-core/src/airflow/executors/workloads/callback.py
+                    )
+                    make_callback.data["kwargs"] = {"context": context}
+                    all_callbacks.append(make_callback)
+                persist_executor_callbacks(callbacks=all_callbacks, session=session)
 
     def _push_xcoms_if_necessary() -> None:
         """Pushes XComs to the database if they are provided."""
